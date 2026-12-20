@@ -6,7 +6,8 @@
 
 Entry for the make.fun competition [World's Worst Guard Dog: The Snack Heist](https://make.fun/bounty/u-ikancesi-world-s-worst-guard-dog-the-snack-heist-525e4e1a).
 
-A wordless comedy picture drawn entirely with Pillow shapes: a beaming
+A wordless comedy picture drawn by a tiny standard-library rasterizer
+(no third-party packages, hand-written PNG encoder): a beaming
 guard dog in a star-badge cap proudly holds the loot sack wide open while
 a raccoon on the kitchen counter tosses cookies down into it, cheeks
 stuffed, a cupcake already stolen. Hearts, a wagging tail, a dropped
@@ -19,4 +20,4 @@ python3 main.py   # writes /output/entry.png, 1024x1024
 ```
 
 Deterministic: fixed coordinates, no randomness, no network, no text in
-the picture. Requires Pillow.
+the picture. Python 3 standard library only.

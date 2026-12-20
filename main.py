@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Wordless comedy image: a proud guard dog helps a raccoon raid snacks.
 
-Draws one original 1024x1024 PNG to /output/entry.png using only Pillow
-shapes (supersampled 2x, then downscaled). No text anywhere in the picture.
-Deterministic: fixed coordinates, no randomness, no clock, no network.
+Draws one original 1024x1024 PNG to /output/entry.png with a tiny
+standard-library rasterizer (supersampled 2x, then box-downscaled) and a
+hand-written PNG encoder: no third-party packages at all. No text anywhere
+in the picture. Deterministic: fixed coordinates, no randomness, no clock,
+no network.
 """
 import math
 import os
-
-from PIL import Image, ImageDraw
+import struct
+import zlib
 
 S = 2  # supersample factor
 W = 1024 * S
@@ -58,39 +60,120 @@ def pts(seq):
 
 
 class Canvas:
+    """Minimal RGB rasterizer over a bytearray, supersampled by S."""
+
     def __init__(self):
-        self.img = Image.new("RGB", (W, W), WALL_TOP)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+        self.px = bytearray(bytes(WALL_TOP) * (W * W))
+        self.d = self  # scene code calls c.d.rectangle like a draw object
+
+    def _span(self, y, x0, x1, color):
+        if y < 0 or y >= W:
+            return
+        x0 = max(0, int(math.ceil(x0)))
+        x1 = min(W - 1, int(math.floor(x1)))
+        if x1 < x0:
+            return
+        base = (y * W + x0) * 3
+        n = x1 - x0 + 1
+        if len(color) == 3:
+            self.px[base:base + 3 * n] = bytes(color) * n
+        else:  # alpha blend
+            a = color[3] / 255.0
+            for i in range(base, base + 3 * n, 3):
+                self.px[i] = int(color[0] * a + self.px[i] * (1 - a))
+                self.px[i + 1] = int(color[1] * a + self.px[i + 1] * (1 - a))
+                self.px[i + 2] = int(color[2] * a + self.px[i + 2] * (1 - a))
+
+    def rectangle(self, b, fill):
+        x0, y0, x1, y1 = b
+        for y in range(int(y0), int(y1)):
+            self._span(y, x0, x1 - 1, fill)
+
+    def _fill_poly(self, seq, color):
+        if color is None:
+            return
+        ys = [p[1] for p in seq]
+        y_lo = max(0, int(math.floor(min(ys))))
+        y_hi = min(W - 1, int(math.ceil(max(ys))))
+        edges = list(zip(seq, seq[1:] + seq[:1]))
+        for y in range(y_lo, y_hi + 1):
+            yc = y + 0.5
+            xs = []
+            for (ax, ay), (bx, by) in edges:
+                if (ay <= yc < by) or (by <= yc < ay):
+                    xs.append(ax + (yc - ay) * (bx - ax) / (by - ay))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self._span(y, xs[i], xs[i + 1], color)
+
+    def _fill_ellipse(self, b, color):
+        if color is None:
+            return
+        x0, y0, x1, y1 = b
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2), max(0.5, (y1 - y0) / 2)
+        for y in range(max(0, int(y0)), min(W - 1, int(y1)) + 1):
+            t = (y + 0.5 - cy) / ry
+            if abs(t) >= 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self._span(y, cx - dx, cx + dx, color)
 
     def ellipse(self, b, fill, outline=INK, width=5):
-        self.d.ellipse(box(*b), fill=fill,
-                       outline=outline, width=sc(width) if outline else 1)
+        bb = box(*b)
+        if outline:
+            self._fill_ellipse(bb, outline)
+            w = sc(width)
+            self._fill_ellipse([bb[0] + w, bb[1] + w, bb[2] - w, bb[3] - w],
+                               fill)
+        else:
+            self._fill_ellipse(bb, fill)
 
     def circle(self, cx, cy, r, fill, outline=INK, width=5):
         self.ellipse((cx - r, cy - r, cx + r, cy + r), fill, outline, width)
 
     def poly(self, seq, fill, outline=INK, width=5):
-        self.d.polygon(pts(seq), fill=fill)
+        self._fill_poly(pts(seq), fill)
         if outline:
-            self.d.line(pts(seq + [seq[0]]), fill=outline,
-                        width=sc(width), joint="curve")
+            self.line(seq + [seq[0]], outline, width)
 
     def line(self, seq, fill=INK, width=6):
         if len(seq) == 1 and len(seq[0]) == 4:  # flat (x0, y0, x1, y1)
             x0, y0, x1, y1 = seq[0]
             seq = [(x0, y0), (x1, y1)]
-        self.d.line(pts(seq), fill=fill, width=sc(width), joint="curve")
-        for x, y in (seq[0], seq[-1]):
+        hw = sc(width) / 2
+        for (ax, ay), (bx, by) in zip(seq, seq[1:]):
+            ax, ay, bx, by = sc(ax), sc(ay), sc(bx), sc(by)
+            dx, dy = bx - ax, by - ay
+            length = math.hypot(dx, dy) or 1.0
+            nx, ny = -dy / length * hw, dx / length * hw
+            self._fill_poly([(ax + nx, ay + ny), (bx + nx, by + ny),
+                             (bx - nx, by - ny), (ax - nx, ay - ny)], fill)
+        for x, y in seq:  # round joints and caps
             r = width / 2
-            self.d.ellipse(box(x - r, y - r, x + r, y + r), fill=fill)
+            self._fill_ellipse(box(x - r, y - r, x + r, y + r), fill)
 
     def arc(self, b, start, end, fill=INK, width=6):
-        self.d.arc(box(*b), start, end, fill=fill, width=sc(width))
+        x0, y0, x1, y1 = b
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        sweep = (end - start) % 360 or 360
+        steps = max(8, int(sweep / 4))
+        seq = [(cx + rx * math.cos(math.radians(start + sweep * i / steps)),
+                cy + ry * math.sin(math.radians(start + sweep * i / steps)))
+               for i in range(steps + 1)]
+        self.line(seq, fill, width)
 
     def rrect(self, b, radius, fill, outline=INK, width=5):
-        self.d.rounded_rectangle(box(*b), radius=sc(radius), fill=fill,
-                                 outline=outline,
-                                 width=sc(width) if outline else 1)
+        x0, y0, x1, y1 = b
+        r = min(radius, (x1 - x0) / 2, (y1 - y0) / 2)
+        seq = []
+        for cx, cy, a0 in ((x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+                           (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)):
+            for i in range(7):
+                a = math.radians(a0 + 90 * i / 6)
+                seq.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        self.poly(seq, fill, outline, width)
 
     def star(self, cx, cy, r, fill=GOLD, rot=-90):
         seq = []
@@ -381,6 +464,41 @@ def props(c):
     c.arc((496, 496, 684, 684), 125, 200, GOLD, 6)
 
 
+def downscale(px):
+    """Box-downscale the supersampled buffer to 1024x1024 RGB rows."""
+    rows = []
+    stride = W * 3
+    for y in range(1024):
+        top = (2 * y) * stride
+        bot = top + stride
+        row = bytearray(1024 * 3)
+        for x in range(1024):
+            i = top + 6 * x
+            j = bot + 6 * x
+            o = 3 * x
+            row[o] = (px[i] + px[i + 3] + px[j] + px[j + 3] + 2) // 4
+            row[o + 1] = (px[i + 1] + px[i + 4] + px[j + 1] + px[j + 4] + 2) // 4
+            row[o + 2] = (px[i + 2] + px[i + 5] + px[j + 2] + px[j + 5] + 2) // 4
+        rows.append(bytes(row))
+    return rows
+
+
+def write_png(path, rows):
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    raw = b"".join(b"\x00" + row for row in rows)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
+    os.chmod(path, 0o644)
+    return len(png)
+
+
 def main():
     c = Canvas()
     background(c)
@@ -389,10 +507,9 @@ def main():
     dog(c)
     sack_and_loot(c)
     props(c)
-    img = c.img.resize((1024, 1024), Image.LANCZOS)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    img.save(OUT, "PNG", optimize=True)
-    print(f"wrote {OUT}: {img.size[0]}x{img.size[1]}")
+    size = write_png(OUT, downscale(c.px))
+    print(f"wrote {OUT}: 1024x1024, {size} bytes")
 
 
 if __name__ == "__main__":
